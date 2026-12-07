@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MIT-0
+
+//! HKEX index futures (Hang Seng Index futures and the H-shares suite).
+//!
+//! Evidence: `docs/evidence/hkex_index_futures.md`.
+
+use crate::calendar::time_zones::{Asia, SelectionInstant};
+
+use super::super::StaticHoursProfile;
+use crate::calendar::SessionRule;
+use crate::calendar::rule::MON_FRI;
+use crate::calendar::schedules::timeline::{Revision, local_date, revisions, select_revision};
+
+// --- Floor (to 2011-03-06) ---------------------------------------------------
+
+static HKEX_INDEX_FLOOR_REGULAR: &[SessionRule] = &[
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 9 * 3600 + 45 * 60,
+        close_ssm: 12 * 3600 + 30 * 60,
+    },
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 14 * 3600 + 30 * 60,
+        close_ssm: 16 * 3600 + 15 * 60,
+    },
+];
+
+pub(crate) static HKEX_INDEX_FLOOR: StaticHoursProfile = StaticHoursProfile {
+    tz: Asia::Hong_Kong,
+    regular: HKEX_INDEX_FLOOR_REGULAR,
+    extended: &[],
+    order_entry: &[],
+    has_daily_close: true,
+    has_weekend_close: true,
+};
+
+// --- Phase 1 (2011-03-07) ----------------------------------------------------
+
+static HKEX_INDEX_PHASE1_REGULAR: &[SessionRule] = &[
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 9 * 3600 + 15 * 60,
+        close_ssm: 12 * 3600,
+    },
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 13 * 3600 + 30 * 60,
+        close_ssm: 16 * 3600 + 15 * 60,
+    },
+];
+
+static HKEX_INDEX_PHASE1_ORDER_ENTRY: &[SessionRule] = &[
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 8 * 3600 + 45 * 60,
+        close_ssm: 9 * 3600 + 15 * 60,
+    },
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 13 * 3600,
+        close_ssm: 13 * 3600 + 30 * 60,
+    },
+];
+
+static HKEX_INDEX_PHASE1: StaticHoursProfile = StaticHoursProfile {
+    tz: Asia::Hong_Kong,
+    regular: HKEX_INDEX_PHASE1_REGULAR,
+    extended: &[],
+    order_entry: HKEX_INDEX_PHASE1_ORDER_ENTRY,
+    has_daily_close: true,
+    has_weekend_close: true,
+};
+
+// --- Phase 2 (2012-03-05) ----------------------------------------------------
+
+static HKEX_INDEX_PHASE2_REGULAR: &[SessionRule] = &[
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 9 * 3600 + 15 * 60,
+        close_ssm: 12 * 3600,
+    },
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 13 * 3600,
+        close_ssm: 16 * 3600 + 15 * 60,
+    },
+];
+
+// The pre-opening periods DMD/004/12 prints for the index futures markets:
+// 8:45-9:15am before the morning session and, from Phase 2, 12:30-1:00pm
+// before the afternoon session. Both only collect orders.
+pub(crate) static HKEX_INDEX_PHASE2_ORDER_ENTRY: &[SessionRule] = &[
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 8 * 3600 + 45 * 60,
+        close_ssm: 9 * 3600 + 15 * 60,
+    },
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 12 * 3600 + 30 * 60,
+        close_ssm: 13 * 3600,
+    },
+];
+
+static HKEX_INDEX_PHASE2: StaticHoursProfile = StaticHoursProfile {
+    tz: Asia::Hong_Kong,
+    regular: HKEX_INDEX_PHASE2_REGULAR,
+    extended: &[],
+    order_entry: HKEX_INDEX_PHASE2_ORDER_ENTRY,
+    has_daily_close: true,
+    has_weekend_close: true,
+};
+
+// --- T+1 session to 11:00pm (2013-04-08) --------------------------------------
+
+static HKEX_INDEX_AHT_2300_EXTENDED: &[SessionRule] = &[SessionRule {
+    days: MON_FRI,
+    open_ssm: 17 * 3600,
+    close_ssm: 23 * 3600,
+}];
+
+static HKEX_INDEX_AHT_2300: StaticHoursProfile = StaticHoursProfile {
+    tz: Asia::Hong_Kong,
+    regular: HKEX_INDEX_PHASE2_REGULAR,
+    extended: HKEX_INDEX_AHT_2300_EXTENDED,
+    order_entry: HKEX_INDEX_PHASE2_ORDER_ENTRY,
+    has_daily_close: true,
+    has_weekend_close: true,
+};
+
+// --- T+1 to 11:45pm, the sourced intersection (from the 2014 witness) --------
+//
+// The 03/11/2014 page witnesses the 11:45pm close with the 5:00pm start; the
+// 22/07/2016 page witnesses the 5:15pm start and the changeover day is
+// uncaptured, so the undated span serves the sourced intersection — the
+// window holding under both states; the 17:00-17:15 slice is the residual.
+
+static HKEX_INDEX_AHT_2345_EXTENDED: &[SessionRule] = &[SessionRule {
+    days: MON_FRI,
+    open_ssm: 17 * 3600 + 15 * 60,
+    close_ssm: 23 * 3600 + 45 * 60,
+}];
+
+static HKEX_INDEX_AHT_2345: StaticHoursProfile = StaticHoursProfile {
+    tz: Asia::Hong_Kong,
+    regular: HKEX_INDEX_PHASE2_REGULAR,
+    extended: HKEX_INDEX_AHT_2345_EXTENDED,
+    order_entry: HKEX_INDEX_PHASE2_ORDER_ENTRY,
+    has_daily_close: true,
+    has_weekend_close: true,
+};
+
+// --- Day close 4:30pm, T+1 5:15pm-11:45pm (first witnessed by the
+// 22/07/2016 page; only the day close changes against the served
+// intersection above) --------------------------------------------------------------
+
+pub(crate) static HKEX_INDEX_1630_REGULAR: &[SessionRule] = &[
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 9 * 3600 + 15 * 60,
+        close_ssm: 12 * 3600,
+    },
+    SessionRule {
+        days: MON_FRI,
+        open_ssm: 13 * 3600,
+        close_ssm: 16 * 3600 + 30 * 60,
+    },
+];
+
+static HKEX_INDEX_AHT_1715_EXTENDED: &[SessionRule] = &[SessionRule {
+    days: MON_FRI,
+    open_ssm: 17 * 3600 + 15 * 60,
+    close_ssm: 23 * 3600 + 45 * 60,
+}];
+
+static HKEX_INDEX_AHT_1715_2345: StaticHoursProfile = StaticHoursProfile {
+    tz: Asia::Hong_Kong,
+    regular: HKEX_INDEX_1630_REGULAR,
+    extended: HKEX_INDEX_AHT_1715_EXTENDED,
+    order_entry: HKEX_INDEX_PHASE2_ORDER_ENTRY,
+    has_daily_close: true,
+    has_weekend_close: true,
+};
+
+// 2026-07-20 — T1 — HKEX-LSD-029-2026 — the T+1 session opens at 17:00.
+
+pub(crate) static HKEX_INDEX_AHT_0300_EXTENDED: &[SessionRule] = &[SessionRule {
+    days: MON_FRI,
+    open_ssm: 17 * 3600,
+    close_ssm: 3 * 3600,
+}];
+
+static HKEX_INDEX_AHT_0300: StaticHoursProfile = StaticHoursProfile {
+    tz: Asia::Hong_Kong,
+    regular: HKEX_INDEX_1630_REGULAR,
+    extended: HKEX_INDEX_AHT_0300_EXTENDED,
+    order_entry: HKEX_INDEX_PHASE2_ORDER_ENTRY,
+    has_daily_close: true,
+    has_weekend_close: true,
+};
+
+// Evidence: docs/evidence/hkex_index_futures.md
+pub(crate) static HKEX_INDEX_FUTURES_REVISIONS: &[Revision] = revisions![
+    (2011, 3, 7, &HKEX_INDEX_PHASE1, "HKEX-HSIF-PAGE-2011-06"),
+    (2012, 3, 5, &HKEX_INDEX_PHASE2, "HKEX-DMD-004-12"),
+    (2013, 4, 8, &HKEX_INDEX_AHT_2300, "HKEX-DMD-022-13"),
+    (2014, 11, 3, &HKEX_INDEX_AHT_2345, "HKEX-HSIF-PAGE-2015-07"),
+    (
+        2016,
+        7,
+        22,
+        &HKEX_INDEX_AHT_1715_2345,
+        "HKEX-HSIF-PAGE-2016-09"
+    ),
+    (2026, 7, 20, &HKEX_INDEX_AHT_0300, "HKEX-LSD-029-2026"),
+];
+
+/// Selects the HKEX index-futures profile in force on `as_of`'s Hong Kong day.
+pub(crate) fn hkex_index_futures_profile_at(
+    as_of: SelectionInstant<'_>,
+) -> &'static StaticHoursProfile {
+    select_revision(
+        local_date(as_of, Asia::Hong_Kong),
+        &HKEX_INDEX_FLOOR,
+        HKEX_INDEX_FUTURES_REVISIONS,
+    )
+}

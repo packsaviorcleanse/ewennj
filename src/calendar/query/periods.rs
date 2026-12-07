@@ -1,0 +1,283 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+// SPDX-License-Identifier: MIT-0
+
+//! Daily, weekly, and monthly close discovery over a [`QueryContext`].
+
+use jiff::{SignedDuration, Timestamp, civil::Date};
+
+use super::gate::SourceGate;
+use super::identity;
+use super::replacement::{self, ExceptionDailyClose};
+use super::schedule::{QueryContext, RuleSet, resolve_rule_bounds, rules};
+use super::sessions::containing_session_with;
+use crate::calendar::rule::SessionKind;
+
+const CLOSE_LOOKAHEAD_DAYS: i64 = 21;
+
+fn update_latest<G: SourceGate>(
+    context: &QueryContext<'_, G>,
+    day: Date,
+    kind: SessionKind,
+    latest: &mut Option<Timestamp>,
+    candidate_open: Timestamp,
+    candidate: Timestamp,
+    ceiling: Option<Timestamp>,
+) -> Result<(), G::Error> {
+    if context.trade_date_for_bounds(candidate_open, candidate) == day
+        && containing_session_with(context, candidate, kind)?.is_none()
+        && ceiling.is_none_or(|limit| candidate <= limit)
+        && latest.is_none_or(|current| candidate > current)
+    {
+        *latest = Some(candidate);
+    }
+    Ok(())
+}
+
+fn latest_close_for_trade_date<G: SourceGate>(
+    context: &QueryContext<'_, G>,
+    day: Date,
+    kind: SessionKind,
+    ceiling: Option<Timestamp>,
+) -> Result<Option<Timestamp>, G::Error> {
+    let weekday = usize::from(day.weekday().to_monday_zero_offset().cast_unsigned());
+    let today = context.profile_for_open_day(day);
+    let mut latest = None;
+
+    for rule in rules(today, RuleSet::Sessions(kind)).filter(|rule| rule.days[weekday]) {
+        if let Some((open, close)) =
+            resolve_rule_bounds(context, day, RuleSet::Sessions(kind), rule)?
+        {
+            update_latest(context, day, kind, &mut latest, open, close, ceiling)?;
+        }
+    }
+
+    if let Ok(yesterday) = day.yesterday() {
+        let previous_weekday =
+            usize::from(yesterday.weekday().to_monday_zero_offset().cast_unsigned());
+        let previous = context.profile_for_open_day(yesterday);
+        for rule in
+            rules(previous, RuleSet::Sessions(kind)).filter(|rule| rule.days[previous_weekday])
+        {
+            if let Some((open, close)) =
+                resolve_rule_bounds(context, yesterday, RuleSet::Sessions(kind), rule)?
+            {
+                update_latest(context, day, kind, &mut latest, open, close, ceiling)?;
+            }
+        }
+    }
+    if let Ok(tomorrow) = day.tomorrow() {
+        let next_weekday = usize::from(tomorrow.weekday().to_monday_zero_offset().cast_unsigned());
+        let next = context.profile_for_open_day(tomorrow);
+        for rule in rules(next, RuleSet::Sessions(kind)).filter(|rule| rule.days[next_weekday]) {
+            if let Some((open, close)) =
+                resolve_rule_bounds(context, tomorrow, RuleSet::Sessions(kind), rule)?
+            {
+                update_latest(context, day, kind, &mut latest, open, close, ceiling)?;
+            }
+        }
+    }
+    Ok(latest)
+}
+
+/// Returns the final close assigned to venue-local trade date `day`.
+///
+/// A caller-supplied exception record answers first and completely: a closed
+/// trade date has no close, and a replaced one takes its close from its own
+/// blocks rather than from the normal-week neighbour scan below, whose
+/// one-day-either-side window cannot reach a block that opens several local
+/// days before its trade date.
+///
+/// A caller record for a withheld date supplies that day's arrangement. The
+/// neighbour scan describes the date from the identity's own tables and
+/// requires coverage for that date first (LAW-COVERAGE).
+pub(in crate::calendar) fn daily_close_for_trade_date<G: SourceGate>(
+    context: &QueryContext<'_, G>,
+    day: Date,
+    kind: SessionKind,
+) -> Result<Option<Timestamp>, G::Error> {
+    match replacement::daily_close(context, day, kind) {
+        ExceptionDailyClose::NoSession => Ok(None),
+        ExceptionDailyClose::Close(close) => Ok(Some(close)),
+        ExceptionDailyClose::NotGoverned => {
+            context.require_answerable(day)?;
+            latest_close_for_trade_date(context, day, kind, None)
+        }
+    }
+}
+
+/// The holiday-table classification behind the `is_closed_trade_date` entry
+/// points: whether the identity's own layers leave trade date `day` without a
+/// final close of `kind`.
+///
+/// The question differs from [`daily_close_for_trade_date`], whose absence
+/// answers the session walks: the **classification** refuses on a
+/// one-flank bridged date (issue #296, the 2026-10-07 ruling). There the
+/// identity's week is sourced and the date's session questions answer, but no
+/// audited window brackets the span from below, so nothing witnesses the
+/// holiday layer and a "not closed" answer would be fabricated from the
+/// normal week; the refusal reports [`crate::CalendarQueryErrorKind::UnresolvedGap`] and
+/// its `normal_week_baseline()` names the sourced week the
+/// date sits inside. A two-flank bridged date keeps answering beside the
+/// disclosed residual — two flanks bracket the span, one does not.
+///
+/// A caller-supplied exception record answers before every gate, exactly as
+/// it does in [`daily_close_for_trade_date`]: the record states the day
+/// itself (the #107 overlay contract), so an overlaid calendar keeps its
+/// observable on a refused date too. After the date's coverage gates, an
+/// effective built-in closure answers from the date itself. Other dates use
+/// [`latest_close_for_trade_date`] to determine the effective session.
+pub(in crate::calendar) fn trade_date_classification<G: SourceGate>(
+    context: &QueryContext<'_, G>,
+    day: Date,
+    kind: SessionKind,
+) -> Result<bool, G::Error> {
+    match replacement::daily_close(context, day, kind) {
+        ExceptionDailyClose::NoSession => return Ok(true),
+        ExceptionDailyClose::Close(_) => return Ok(false),
+        ExceptionDailyClose::NotGoverned => {}
+    }
+    context.require_holiday_classification(day)?;
+    context.require_answerable(day)?;
+    if context.is_builtin_closed(day) {
+        // The row removes every session assigned to this trade date, even
+        // when its usual opening lands on a withheld neighbouring date.
+        return Ok(true);
+    }
+    Ok(latest_close_for_trade_date(context, day, kind, None)?.is_none())
+}
+
+pub(in crate::calendar) fn next_daily_close_after_with<G: SourceGate>(
+    context: &QueryContext<'_, G>,
+    instant: Timestamp,
+    kind: SessionKind,
+) -> Result<Option<Timestamp>, G::Error> {
+    Ok(
+        next_daily_close_and_trade_date_after_with(context, instant, kind)?
+            .map(|(_day, close)| close),
+    )
+}
+
+/// Walks forward from `instant` for the next daily close, at most
+/// `CLOSE_LOOKAHEAD_DAYS` days.
+///
+/// Running out of window is
+/// [`crate::CalendarQueryErrorKind::SearchExhausted`]
+/// for an identity-backed source, reported against the day the walk stopped on: it is
+/// a different answer from a day the identity refuses, which the per-day gate
+/// below raises instead (LAW-COVERAGE). A **detached fixed snapshot** has no
+/// coverage to attribute an error to — its gate is infallible — so it keeps
+/// its exhaustive `None` absence.
+fn next_daily_close_and_trade_date_after_with<G: SourceGate>(
+    context: &QueryContext<'_, G>,
+    instant: Timestamp,
+    kind: SessionKind,
+) -> Result<Option<(Date, Timestamp)>, G::Error> {
+    let tz = context.tz();
+    let local_day = tz.to_datetime(instant).date();
+    let mut day = local_day.yesterday().ok().unwrap_or(local_day);
+    // The walk starts one local day back because a close can still be assigned
+    // to the day before the instant's own: SET Thailand's convention dates an
+    // after-midnight night phase to its prior local opening date
+    // (`back_dates_trade_dates`), and a replacement record keyed to the start
+    // day can own blocks whose windows reach past it. Under the close-date
+    // default every occurrence assigned to the start day closes within it —
+    // strictly before the instant's local day begins — and a wrapping rule
+    // opening there is dated by its own close's day, which the walk reaches
+    // through the next trade date's neighbour scan without reading the start
+    // day at all. Visiting a start day that cannot contribute demands an
+    // answer for the neighbour itself, and a refused window-edge neighbour
+    // would then refuse a walk whose answer lies entirely on the queried day
+    // and after it (#257).
+    if day < local_day
+        && !identity::back_dates_trade_dates(context)
+        && !context.replacement_blocks_may_reach(day, day)
+    {
+        day = local_day;
+    }
+    for _ in 0..CLOSE_LOOKAHEAD_DAYS {
+        if let Some(close) = daily_close_for_trade_date(context, day, kind)?
+            && close > instant
+        {
+            return Ok(Some((day, close)));
+        }
+        let Some(next) = day.tomorrow().ok() else {
+            return Ok(None);
+        };
+        day = next;
+    }
+    // The bounded horizon ran out. The gate attributes the exhaustion for an
+    // identity-backed source and is infallible for a detached snapshot, whose
+    // bounded `None` is then the walk's own answer.
+    context.search_exhausted(day)?;
+    Ok(None)
+}
+
+pub(in crate::calendar) fn trade_date_for_daily_close<G: SourceGate>(
+    context: &QueryContext<'_, G>,
+    close: Timestamp,
+    kind: SessionKind,
+) -> Result<Option<Date>, G::Error> {
+    let Some(probe) = close.checked_sub(SignedDuration::from_nanos(1)).ok() else {
+        return Ok(None);
+    };
+    let Some((open, resolved_close)) = containing_session_with(context, probe, kind)? else {
+        return Ok(None);
+    };
+    Ok((resolved_close == close).then(|| context.trade_date_for_bounds(open, close)))
+}
+
+pub(in crate::calendar) fn next_weekly_close_after_with<G: SourceGate>(
+    context: &QueryContext<'_, G>,
+    instant: Timestamp,
+    kind: SessionKind,
+) -> Result<Option<Timestamp>, G::Error> {
+    let Some((mut trade_date, mut close)) =
+        next_daily_close_and_trade_date_after_with(context, instant, kind)?
+    else {
+        return Ok(None);
+    };
+    loop {
+        let week = super::civil::iso_week(trade_date);
+        let Some(probe) = close.checked_add(SignedDuration::from_nanos(1)).ok() else {
+            return Ok(Some(close));
+        };
+        let Some((next_trade_date, next)) =
+            next_daily_close_and_trade_date_after_with(context, probe, kind)?
+        else {
+            return Ok(Some(close));
+        };
+        if super::civil::iso_week(next_trade_date) != week {
+            return Ok(Some(close));
+        }
+        trade_date = next_trade_date;
+        close = next;
+    }
+}
+
+pub(in crate::calendar) fn next_monthly_close_after_with<G: SourceGate>(
+    context: &QueryContext<'_, G>,
+    instant: Timestamp,
+    kind: SessionKind,
+) -> Result<Option<Timestamp>, G::Error> {
+    let Some((mut trade_date, mut close)) =
+        next_daily_close_and_trade_date_after_with(context, instant, kind)?
+    else {
+        return Ok(None);
+    };
+    loop {
+        let month = (trade_date.year(), trade_date.month());
+        let Some(probe) = close.checked_add(SignedDuration::from_nanos(1)).ok() else {
+            return Ok(Some(close));
+        };
+        let Some((next_trade_date, next)) =
+            next_daily_close_and_trade_date_after_with(context, probe, kind)?
+        else {
+            return Ok(Some(close));
+        };
+        if (next_trade_date.year(), next_trade_date.month()) != month {
+            return Ok(Some(close));
+        }
+        trade_date = next_trade_date;
+        close = next;
+    }
+}
